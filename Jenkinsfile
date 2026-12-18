@@ -1,48 +1,78 @@
 pipeline {
     agent any
-    environment {
-        DOCKERHUB_CREDENTIALS = credentials('Docker_access')
-        IMAGE_NAME = 'majortife/flask-portfolio-app'
-    }
 
     stages {
-        stage('Checkout Code') {
+        stage('Checkout SCM') {
             steps {
-                git branch: 'main',
-                url: 'https://github.com/majortife/Jenkins-Flask-app.git'
-                 }
-        }
-        stage('Run Lint Test') {
-            steps {
-                sh 'pip3 install --break-system-packages flake8'
-                sh 'flake8 . || true'
-                  }
-            }
-
-        stage('Build Docker Image') {
-            steps {
-                sh 'docker build -t $IMAGE_NAME:$BUILD_NUMBER .'
+                echo 'Checking source code'
+                git branch: 'main', url: 'https://github.com/majortife/Jenkins-Flask-app'
             }
         }
 
-        stage('Push to DockerHub') {
+        stage('Code Quality & Testing') {
             steps {
-                script {
-                    sh 'echo $DOCKERHUB_CREDENTIALS_PSW | docker login -u $DOCKERHUB_CREDENTIALS_USR --password-stdin'
-                    sh 'docker push $IMAGE_NAME:$BUILD_NUMBER'
+                sh '''
+                    set -e
+
+                    python3 -m venv .venv
+                    . .venv/bin/activate
+                    pip install --no-cache-dir -r requirements-dev.txt
+                    python -m compileall -q app.py
+                    PYTHONPATH=. pytest -v
+                '''
+            }
+        }
+
+        stage('Build Image') {
+            steps {
+                echo 'Building Image'
+                sh '''
+                    set -e
+                    docker build -t majortife/jenkins-flask-app:${BUILD_NUMBER} .
+                '''
+            }
+        }
+
+        stage('Docker Login and Image push') {
+            steps {
+                withCredentials([usernamePassword(
+                    credentialsId: 'docker_access',
+                    passwordVariable: 'password',
+                    usernameVariable: 'username'
+                )]) {
+                    sh '''
+                        set -e
+                        echo "Logging into docker registry"
+                        echo "$password" | docker login -u "$username" --password-stdin
+                        echo "Pushing image to repository"
+                        docker push majortife/jenkins-flask-app:${BUILD_NUMBER}
+                    '''
                 }
             }
         }
-
-        stage('Deploy to Stage') {
+        stage('Deploy to EC2') {
             steps {
-                sh 'docker run -d -p 5002:5000 $IMAGE_NAME:$BUILD_NUMBER'
+                sh '''
+                    set -e
+                    docker pull majortife/jenkins-flask-app:${BUILD_NUMBER}
+                    docker rm -f flask-app || true
+                    docker run -d \
+                      --name flask-app \
+                      --restart unless-stopped \
+                      -p 5000:5000 \
+                      majortife/jenkins-flask-app:${BUILD_NUMBER}
+                '''
             }
         }
-    }
-
-    post {
-        success { echo '✅ Build, Test, and Deploy completed successfully!' }
-        failure { echo '❌ Pipeline failed. Check logs.' }
-    }
-}
+        stage('Verify Deployment') {
+            steps {
+                sh '''
+                    set -e
+                    sleep 2
+                    docker ps --filter "name=flask-app" --format "{{.Names}} {{.Status}}"
+                    curl -fsS http://127.0.0.1:5000/ > /dev/null
+                '''
+                    }
+                }
+            }
+        }
